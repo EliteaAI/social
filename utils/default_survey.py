@@ -1,0 +1,118 @@
+"""Default "NPS Elitea" survey definition and the rule for upgrading an untouched old copy (#8122).
+
+Pure logic with no database imports, so it can be unit tested. The same definition exists in admin_ui
+(restore default and the NPS template); the two copies must stay identical.
+"""
+import copy
+
+DEFAULT_SURVEY_NAME = "NPS Elitea"
+DEFAULT_SURVEY_MARKER = "nps"
+
+_REASON_HELPER_TEXT = (
+    "Tell us about how ELITEA works for you, or what we should add next. "
+    "Your words go straight to the product team."
+)
+
+_DEFAULT_SURVEY = {
+    "name": DEFAULT_SURVEY_NAME,
+    "description": "Net Promoter Score survey for Elitea (internal note for POs/Admins).",
+    "enabled": False,
+    "dismissible": True,
+    "questions": [
+        {
+            "position": 0,
+            "title": "How likely are you to recommend ELITEA to a friend or colleague?",
+            "question_type": "slider",
+            "options": {
+                "min": 0,
+                "max": 10,
+                "min_label": "Not at all likely",
+                "max_label": "Extremely likely",
+                "layout": "nps",
+                "default_key": "score",
+                "default_survey": DEFAULT_SURVEY_MARKER,
+                "placement": "bottom_right",
+            },
+        },
+        {
+            "position": 1,
+            "title": "What is the main reason for your score?",
+            "question_type": "open",
+            "options": {
+                "default_key": "reason",
+                "description": _REASON_HELPER_TEXT,
+                "placeholder": "Example: I would like to see token usage per pipeline run...",
+                "max_length": 600,
+                "score_titles": {
+                    "low": "We are sorry it has not been great. What went wrong or what is frustrating?",
+                    "mid": "What would make ELITEA a 9 or 10 for you?",
+                    "high": "Great to hear. What do you like most, and what should we add next?",
+                },
+            },
+        },
+        {
+            "position": 2,
+            "title": "What kind of feedback is it?",
+            "question_type": "radio",
+            "options": {
+                "default_key": "type",
+                "choices": ["Feature idea", "Something is not working", "What I like"],
+            },
+        },
+        {
+            "position": 3,
+            "title": "Which area is it about?",
+            "question_type": "checkbox",
+            "options": {
+                "default_key": "area",
+                "choices": [
+                    "Agents",
+                    "Pipelines",
+                    "Toolkits and MCP",
+                    "Models",
+                    "Usage and limits",
+                    "Docs and onboarding",
+                    "Other",
+                ],
+            },
+        },
+    ],
+}
+
+
+def build_default_survey() -> dict:
+    """Return a fresh copy of the default survey definition (safe to mutate)."""
+    return copy.deepcopy(_DEFAULT_SURVEY)
+
+
+def is_default_survey_marker(options) -> bool:
+    """True when a question's options carry the default-survey marker."""
+    return isinstance(options, dict) and options.get("default_survey") == DEFAULT_SURVEY_MARKER
+
+
+def should_replace_legacy_default(
+    survey_enabled: bool,
+    survey_created_at,
+    survey_updated_at,
+    answer_count: int,
+    questions: list,
+) -> bool:
+    """Decide whether an existing default survey is still the untouched old seed and can be upgraded.
+
+    All of these must hold (AC-26); anything else is left exactly as the admin has it (AC-27, AC-28):
+    - it is disabled;
+    - it has no answer rows at all (shown and dismissed rows count too);
+    - the survey was never edited (created_at == updated_at);
+    - it has exactly one question and that question was never edited either.
+
+    `questions` is a list of dicts with `created_at` and `updated_at`.
+    """
+    if survey_enabled or answer_count:
+        return False
+    if survey_created_at is None or survey_created_at != survey_updated_at:
+        return False
+    if len(questions) != 1:
+        return False
+    question = questions[0]
+    created_at = question.get("created_at")
+    return created_at is not None and created_at == question.get("updated_at")

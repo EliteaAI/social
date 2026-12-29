@@ -1,7 +1,7 @@
 from datetime import datetime
 
 from pydantic.v1 import ValidationError
-from sqlalchemy import desc
+from sqlalchemy import desc, func
 
 from tools import auth, db
 from pylon.core.tools import web, log
@@ -46,6 +46,9 @@ def _upsert_answer_row(session, survey, question, user_id, user_email=None):
         row.question_title = question.title
         if not row.user_email:
             row.user_email = user_email or _resolve_user_email(user_id)
+        # A repeated identical answer or dismissal changes no column, so `onupdate` never fires and a
+        # restarted survey would come back on every page load. A SQL expression always forces the UPDATE (#8122)
+        row.updated_at = func.now()
     return row
 
 
@@ -229,8 +232,9 @@ class RPC:
                 return {"ok": False, "error": f"Survey with id '{survey_id}' not found"}
             questions = session.query(SurveyQuestion).filter(
                 SurveyQuestion.survey_id == survey_id).all()
+            user_email = _resolve_user_email(user_id)
             for question in questions:
-                row = _upsert_answer_row(session, survey, question, user_id)
+                row = _upsert_answer_row(session, survey, question, user_id, user_email)
                 row.shown = True
             session.commit()
             return {"ok": True, "result": "shown"}
@@ -243,8 +247,9 @@ class RPC:
                 return {"ok": False, "error": f"Survey with id '{survey_id}' not found"}
             questions = session.query(SurveyQuestion).filter(
                 SurveyQuestion.survey_id == survey_id).all()
+            user_email = _resolve_user_email(user_id)
             for question in questions:
-                row = _upsert_answer_row(session, survey, question, user_id)
+                row = _upsert_answer_row(session, survey, question, user_id, user_email)
                 row.dismissed = True
             session.commit()
             return {"ok": True, "result": "dismissed"}
@@ -273,6 +278,9 @@ class RPC:
                 row = _upsert_answer_row(session, survey, question, user_id, user_email)
                 row.answer = {"value": item.get("answer")}
                 row.shown = True
+                # The report filters on created_at: it must be the submit time, not the time of an
+                # earlier dismissal in a previous round (#8122, AC-24b)
+                row.created_at = func.now()
             session.commit()
             return {"ok": True, "result": "submitted"}
 
@@ -300,7 +308,8 @@ class RPC:
                     pass
 
             total = query.count()
-            query = query.order_by(desc(SurveyAnswer.created_at))
+            # Answers of one submit share created_at; id makes the order stable so pages never repeat or skip rows
+            query = query.order_by(desc(SurveyAnswer.created_at), desc(SurveyAnswer.id))
             rows = query.limit(limit).offset(offset).all()
             return {
                 "ok": True,
