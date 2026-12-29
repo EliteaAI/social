@@ -100,8 +100,10 @@ def is_default_survey_marker(options) -> bool:
 def has_legacy_score_question(questions: list) -> bool:
     """True when a survey still has the score question of the old seed and no default key on any question.
 
-    The same rule as in admin_ui (`extractSurveySettings`): a survey of an admin's own that merely carries the
-    name of the default one does not match, so it is never marked as the default survey.
+    This is the rule of the seed only, and it is the narrower one: a survey of an admin's own that merely
+    carries the name of the default one does not match, so the seed never marks it. admin_ui
+    (`extractSurveySettings`) is deliberately broader: it treats any survey with this name and no default key
+    as the default survey, and writes the marker when an admin saves it.
     """
     if any("default_key" in (q.get("options") or {}) for q in questions):
         return False
