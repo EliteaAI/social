@@ -154,7 +154,8 @@ class Module(module.ModuleModel):
         from .models.surveys import Survey, SurveyQuestion, SurveyAnswer  # pylint: disable=C0415
         from .utils.default_survey import (  # pylint: disable=C0415
             DEFAULT_SURVEY_MARKER, DEFAULT_SURVEY_NAME, DEFAULT_SURVEY_SEED_LOCK_KEY,
-            build_default_survey, should_replace_legacy_default,
+            build_default_survey, has_legacy_score_question, is_default_survey_marker,
+            should_replace_legacy_default,
         )
 
         def add_questions(session, survey_id, definition):
@@ -204,13 +205,26 @@ class Module(module.ModuleModel):
                     SurveyQuestion.survey_id == survey.id).all()
                 answer_count = session.query(func.count(SurveyAnswer.id)).filter(
                     SurveyAnswer.survey_id == survey.id).scalar() or 0
+                question_facts = [
+                    {"title": q.title, "question_type": q.question_type, "options": q.options,
+                     "created_at": q.created_at, "updated_at": q.updated_at}
+                    for q in questions
+                ]
                 if not should_replace_legacy_default(
                     survey_enabled=survey.enabled,
                     survey_created_at=survey.created_at,
                     survey_updated_at=survey.updated_at,
                     answer_count=answer_count,
-                    questions=[{"created_at": q.created_at, "updated_at": q.updated_at} for q in questions],
+                    questions=question_facts,
                 ):
+                    # A kept survey that is still the old seed's survey gets the marker, so it is found after
+                    # a rename (AC-27b) and gets Restore default (AC-27). Nothing else of it is changed
+                    if (has_legacy_score_question(question_facts)
+                            and not any(is_default_survey_marker(q.options) for q in questions)):
+                        first = min(questions, key=lambda q: (q.position or 0, q.id))
+                        first.options = {**(first.options or {}), "default_survey": DEFAULT_SURVEY_MARKER}
+                        session.commit()
+                        log.info("Marked the kept default 'NPS Elitea' survey")
                     return
 
                 survey.description = definition["description"]

@@ -16,8 +16,18 @@ def default_survey(utils_path):
 NOW = datetime(2026, 12, 28, 12, 0, 0)
 
 
-def _question(created_at=NOW, updated_at=NOW):
-    return {"created_at": created_at, "updated_at": updated_at}
+LEGACY_TITLE = "How likely are you to recommend Elitea to a friend or colleague?"
+
+
+def _question(created_at=NOW, updated_at=NOW, title=LEGACY_TITLE, options=None, question_type="slider"):
+    """The old seed's question by default: created with the survey, never edited, no marker or key."""
+    return {
+        "created_at": created_at,
+        "updated_at": updated_at,
+        "title": title,
+        "options": {"min": 0, "max": 10} if options is None else options,
+        "question_type": question_type,
+    }
 
 
 # The whole default definition. admin_ui has the same literal in its own tests (nps survey helpers); when
@@ -221,3 +231,34 @@ class TestShouldReplaceLegacyDefault:
     def test_missing_timestamps_are_left_alone(self, default_survey):
         assert self._rule(default_survey, survey_created_at=None, survey_updated_at=None) is False
         assert self._rule(default_survey, questions=[_question(created_at=None, updated_at=None)]) is False
+
+    def test_a_question_created_after_the_survey_is_not_the_old_seed(self, default_survey):
+        later = _question(created_at=NOW + timedelta(seconds=5), updated_at=NOW + timedelta(seconds=5))
+
+        assert self._rule(default_survey, questions=[later]) is False
+
+    def test_a_question_with_another_title_is_not_the_old_seed(self, default_survey):
+        assert self._rule(default_survey, questions=[_question(title="Something else")]) is False
+
+    @pytest.mark.parametrize("options", [{"default_survey": "nps"}, {"default_key": "score"}])
+    def test_a_question_of_the_new_default_is_not_the_old_seed(self, default_survey, options):
+        assert self._rule(default_survey, questions=[_question(options=options)]) is False
+
+    def test_a_question_without_options_can_still_be_the_old_seed(self, default_survey):
+        assert self._rule(default_survey, questions=[_question(options=None)]) is True
+
+
+class TestHasLegacyScoreQuestion:
+    def test_the_old_seed_question_counts(self, default_survey):
+        assert default_survey.has_legacy_score_question([_question()]) is True
+
+    def test_another_title_does_not_count(self, default_survey):
+        assert default_survey.has_legacy_score_question([_question(title="Own question")]) is False
+
+    def test_a_question_that_is_not_a_slider_does_not_count(self, default_survey):
+        assert default_survey.has_legacy_score_question([_question(question_type="open")]) is False
+
+    def test_a_default_key_on_any_question_does_not_count(self, default_survey):
+        keyed = _question(title="Reason", options={"default_key": "reason"})
+
+        assert default_survey.has_legacy_score_question([_question(), keyed]) is False

@@ -11,6 +11,7 @@ from sqlalchemy import update
 from stubs.survey_env import get_survey_env
 
 OLD = datetime(2020, 1, 1, 12, 0, 0)
+LEGACY_TITLE = 'How likely are you to recommend Elitea to a friend or colleague?'
 USER = 7
 
 
@@ -310,6 +311,16 @@ class TestAnswerListOrder:
 
         assert result == {'ok': False, 'status': 400, 'error': 'offset cannot be combined with cursor'}
 
+    def test_a_limit_of_zero_returns_the_total_and_no_rows(self, surveys):
+        survey_id, (question_id,) = _seed_survey(surveys)
+        self._seed_answers(surveys, survey_id, question_id, 3)
+
+        result = surveys.rpc.list_survey_answers(survey_id, {'limit': 0})['result']
+
+        assert result['total'] == 3
+        assert result['rows'] == []
+        assert result['next_cursor'] is None
+
     def test_an_offset_without_a_cursor_still_works(self, surveys):
         survey_id, (question_id,) = _seed_survey(surveys)
         self._seed_answers(surveys, survey_id, question_id, 4)
@@ -505,7 +516,7 @@ class TestSeedDefaultSurvey:
             session.add(survey)
             session.flush()
             session.add(surveys.models.SurveyQuestion(
-                survey_id=survey.id, title='old', question_type='slider',
+                survey_id=survey.id, title=LEGACY_TITLE, question_type='slider',
                 options={'min': 0, 'max': 10}, position=0, created_at=OLD, updated_at=OLD))
             return survey.id
 
@@ -517,7 +528,23 @@ class TestSeedDefaultSurvey:
         questions = self._questions(surveys, survey_id)
         assert len(questions) == 4
         assert self._survey_names(surveys) == ['NPS Elitea']
-        assert questions[0]['title'] != 'old'
+        assert questions[0]['title'] != LEGACY_TITLE
+
+    def test_an_old_seed_stamped_by_the_database_in_one_transaction_is_upgraded(self, surveys):
+        """Like the old start-up code: no explicit times, survey and question written in one transaction."""
+        with surveys.session() as session:
+            survey = surveys.models.Survey(name='NPS Elitea', description='old', enabled=False, dismissible=True)
+            session.add(survey)
+            session.flush()
+            session.add(surveys.models.SurveyQuestion(
+                survey_id=survey.id, title=LEGACY_TITLE, question_type='slider',
+                options={'min': 0, 'max': 10, 'min_label': 'Not likely', 'max_label': 'Very likely',
+                         'style': 'buttons'}, position=0))
+            survey_id = survey.id
+
+        surveys.seed_module()
+
+        assert len(self._questions(surveys, survey_id)) == 4
 
     def test_an_enabled_old_seed_is_left_alone(self, surveys):
         survey_id = self._seed_legacy(surveys, enabled=True)
@@ -525,7 +552,7 @@ class TestSeedDefaultSurvey:
         surveys.seed_module()
 
         questions = self._questions(surveys, survey_id)
-        assert [q['title'] for q in questions] == ['old']
+        assert [q['title'] for q in questions] == [LEGACY_TITLE]
         assert self._only_survey(surveys)['enabled'] is True
 
     def test_an_old_seed_with_answers_is_left_alone(self, surveys):
@@ -545,6 +572,82 @@ class TestSeedDefaultSurvey:
         surveys.seed_module()
 
         assert len(self._questions(surveys, survey_id)) == 1
+
+    def _marked(self, surveys, survey_id):
+        return [q['options'].get('default_survey') for q in self._questions(surveys, survey_id)]
+
+    def test_a_kept_old_seed_gets_the_marker_and_nothing_else_changes(self, surveys):
+        survey_id = self._seed_legacy(surveys, enabled=True)
+
+        surveys.seed_module()
+
+        questions = self._questions(surveys, survey_id)
+        assert [q['title'] for q in questions] == [LEGACY_TITLE]
+        assert questions[0]['options'] == {'min': 0, 'max': 10, 'default_survey': 'nps'}
+        assert self._only_survey(surveys)['enabled'] is True
+
+    def test_a_kept_old_seed_with_an_edited_title_is_not_marked(self, surveys):
+        survey_id = self._seed_legacy(surveys, enabled=True)
+        with surveys.session() as session:
+            session.query(surveys.models.SurveyQuestion).filter_by(survey_id=survey_id).update(
+                {'title': 'Reworded'})
+
+        surveys.seed_module()
+
+        assert self._marked(surveys, survey_id) == [None]
+
+    def test_a_kept_old_seed_that_was_renamed_is_found_again_and_not_seeded_twice(self, surveys):
+        survey_id = self._seed_legacy(surveys, enabled=True)
+        surveys.seed_module()
+        with surveys.session() as session:
+            session.query(surveys.models.Survey).filter_by(id=survey_id).update({'name': 'NPS 2027'})
+
+        surveys.seed_module()
+
+        assert self._survey_names(surveys) == ['NPS 2027']
+
+    def test_a_survey_of_the_admin_with_the_default_name_is_not_marked(self, surveys):
+        survey_id = self._seed_legacy(surveys, enabled=True)
+        with surveys.session() as session:
+            session.query(surveys.models.SurveyQuestion).filter_by(survey_id=survey_id).update(
+                {'title': 'Own question'})
+
+        surveys.seed_module()
+
+        assert self._marked(surveys, survey_id) == [None]
+
+    def test_a_trimmed_new_default_is_not_taken_for_the_old_seed(self, surveys):
+        surveys.seed_module()
+        survey_id = self._only_survey(surveys)['id']
+        with surveys.session() as session:
+            session.query(surveys.models.SurveyQuestion).filter(
+                surveys.models.SurveyQuestion.survey_id == survey_id,
+                surveys.models.SurveyQuestion.position != 0,
+            ).delete()
+            session.query(surveys.models.Survey).filter_by(id=survey_id).update(
+                {'created_at': OLD, 'updated_at': OLD})
+            session.query(surveys.models.SurveyQuestion).filter_by(survey_id=survey_id).update(
+                {'created_at': OLD, 'updated_at': OLD})
+        before = self._questions(surveys, survey_id)
+
+        surveys.seed_module()
+
+        after = self._questions(surveys, survey_id)
+        assert [q['id'] for q in after] == [q['id'] for q in before] == [before[0]['id']]
+
+    def test_a_question_that_replaced_the_old_one_is_not_taken_for_the_old_seed(self, surveys):
+        survey_id = self._seed_legacy(surveys)
+        with surveys.session() as session:
+            session.query(surveys.models.SurveyQuestion).filter_by(survey_id=survey_id).delete()
+            session.add(surveys.models.SurveyQuestion(
+                survey_id=survey_id, title='New question', question_type='slider',
+                options={'min': 0, 'max': 10}, position=0))
+            session.query(surveys.models.SurveyQuestion).filter_by(survey_id=survey_id).update(
+                {'created_at': OLD + timedelta(days=1), 'updated_at': OLD + timedelta(days=1)})
+
+        surveys.seed_module()
+
+        assert [q['title'] for q in self._questions(surveys, survey_id)] == ['New question']
 
     def test_a_renamed_default_survey_is_found_by_its_marker(self, surveys):
         surveys.seed_module()

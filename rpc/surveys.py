@@ -369,6 +369,7 @@ class RPC:
                     "total": total,
                     "rows": [r.to_json() for r in rows],
                     "head_cursor": _row_cursor(newest) if newest else None,
-                    "next_cursor": _row_cursor(rows[-1]) if has_more else None,
+                    # limit=0 fetches one row only to learn has_more; there is no last row to continue from
+                    "next_cursor": _row_cursor(rows[-1]) if has_more and rows else None,
                 },
             }
