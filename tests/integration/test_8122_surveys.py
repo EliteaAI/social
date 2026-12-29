@@ -435,9 +435,13 @@ class TestAnswerListStatusCodes:
 class TestSavingWithoutChangesKeepsTheSurveyHidden:
     """A save that changes nothing must not show the survey again to people who answered it."""
 
-    def _save(self, surveys, survey_id, **fields):
+    @pytest.fixture(autouse=True)
+    def _admin_user(self, monkeypatch):
+        # The `tools` stub is shared by every suite in the process, so the change is undone after each test
         import sys
-        sys.modules['tools'].auth.current_user = lambda: {'id': 1}
+        monkeypatch.setattr(sys.modules['tools'].auth, 'current_user', lambda: {'id': 1}, raising=False)
+
+    def _save(self, surveys, survey_id, **fields):
         return surveys.rpc.update_survey.__func__(surveys.rpc, survey_id, fields)
 
     def _updated_at(self, surveys, survey_id):
