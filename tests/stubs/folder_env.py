@@ -269,6 +269,10 @@ def build_env(projects=(1, 2)):
 
     if dsn:
         engine = create_engine(dsn, future=True)
+        # The tenant schemas of a real database are made by the platform; a scratch database has none
+        with engine.begin() as conn:
+            for project_id in projects:
+                conn.exec_driver_sql(f'CREATE SCHEMA IF NOT EXISTS "p_{project_id}"')
     else:
         _compile_pg_types_for_sqlite()
         engine = create_engine(

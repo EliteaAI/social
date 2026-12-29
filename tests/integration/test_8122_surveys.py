@@ -308,7 +308,7 @@ class TestAnswerListOrder:
 
         result = surveys.rpc.list_survey_answers(survey_id, {'limit': 2, 'cursor': cursor, 'offset': 1})
 
-        assert result == {'ok': False, 'error': 'offset cannot be combined with cursor'}
+        assert result == {'ok': False, 'status': 400, 'error': 'offset cannot be combined with cursor'}
 
     def test_an_offset_without_a_cursor_still_works(self, surveys):
         survey_id, (question_id,) = _seed_survey(surveys)
@@ -326,7 +326,7 @@ class TestAnswerListOrder:
         result = surveys.rpc.list_survey_answers(survey_id, {'cursor': cursor})
 
         if cursor:
-            assert result == {'ok': False, 'error': 'Invalid cursor'}
+            assert result == {'ok': False, 'status': 400, 'error': 'Invalid cursor'}
         else:
             assert result['ok'] is True
 
@@ -346,6 +346,79 @@ class TestAnswerListOrder:
         window = {'date_from': (datetime.now() - timedelta(days=1)).isoformat()}
 
         assert surveys.rpc.list_survey_answers(survey_id, window)['result']['total'] == 1
+
+
+class TestDateFilterWithTheBoundTheReportSends:
+    """admin_ui sends `toISOString()`: an aware UTC bound with a trailing Z, against a naive column.
+
+    The column is written by the database clock (`func.now()`). Run these with SOCIAL_TEST_PG_DSN on a database
+    whose time zone is not UTC to see the skew the review asked about: a bound that is read in another zone than
+    the one the rows were written in puts a row hours outside a window that contains it.
+    """
+
+    @staticmethod
+    def _bound(delta):
+        from datetime import timezone
+        return (datetime.now(timezone.utc) + delta).strftime('%Y-%m-%dT%H:%M:%S.000Z')
+
+    def _submit_now(self, surveys):
+        survey_id, (question_id,) = _seed_survey(surveys)
+        surveys.rpc.submit_survey_response(
+            survey_id, {'answers': [{'question_id': question_id, 'answer': 8}]}, USER)
+        return survey_id
+
+    def test_an_answer_given_now_is_inside_a_window_around_now(self, surveys):
+        survey_id = self._submit_now(surveys)
+        window = {'date_from': self._bound(timedelta(minutes=-5)), 'date_to': self._bound(timedelta(minutes=5))}
+
+        assert surveys.rpc.list_survey_answers(survey_id, window)['result']['total'] == 1
+
+    def test_an_answer_given_now_is_outside_a_window_that_ended_yesterday(self, surveys):
+        survey_id = self._submit_now(surveys)
+        window = {'date_from': self._bound(timedelta(days=-2)), 'date_to': self._bound(timedelta(days=-1))}
+
+        assert surveys.rpc.list_survey_answers(survey_id, window)['result']['total'] == 0
+
+    def test_an_answer_given_now_is_outside_a_window_that_starts_tomorrow(self, surveys):
+        survey_id = self._submit_now(surveys)
+        window = {'date_from': self._bound(timedelta(days=1)), 'date_to': self._bound(timedelta(days=2))}
+
+        assert surveys.rpc.list_survey_answers(survey_id, window)['result']['total'] == 0
+
+
+class TestAnswerListStatusCodes:
+    """The HTTP status of the report endpoint: the caller's mistakes are 400, anything else is a server error."""
+
+    @staticmethod
+    def _call(monkeypatch, surveys, result):
+        import importlib.util
+        import pathlib
+        import sys
+        import types
+
+        tools = sys.modules['tools']
+        monkeypatch.setattr(tools, 'api_tools', types.SimpleNamespace(
+            APIModeHandler=object, APIBase=object, with_modes=lambda urls: urls), raising=False)
+        monkeypatch.setitem(sys.modules, 'flask', types.SimpleNamespace(
+            request=types.SimpleNamespace(args={}), has_request_context=lambda: False))
+        path = pathlib.Path(__file__).resolve().parents[2] / 'api' / 'v2' / 'survey_answers.py'
+        spec = importlib.util.spec_from_file_location('survey_answers_api_under_test', path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        handler = module.AdminAPI()
+        handler.module = types.SimpleNamespace(list_survey_answers=lambda survey_id, args: result)
+        return handler.get(1)
+
+    def test_a_good_list_is_200(self, surveys, monkeypatch):
+        assert self._call(monkeypatch, surveys, {'ok': True, 'result': {}})[1] == 200
+
+    def test_a_failure_that_names_a_status_keeps_it(self, surveys, monkeypatch):
+        failure = {'ok': False, 'status': 400, 'error': 'Invalid cursor'}
+
+        assert self._call(monkeypatch, surveys, failure) == (failure, 400)
+
+    def test_a_failure_without_a_status_is_a_server_error(self, surveys, monkeypatch):
+        assert self._call(monkeypatch, surveys, {'ok': False, 'error': 'database is gone'})[1] == 500
 
 
 class TestSavingWithoutChangesKeepsTheSurveyHidden:

@@ -338,11 +338,11 @@ class RPC:
 
             cursor = args.get("cursor")
             if cursor and offset:
-                return {"ok": False, "error": "offset cannot be combined with cursor"}
+                return {"ok": False, "status": 400, "error": "offset cannot be combined with cursor"}
             if cursor:
                 parsed = _parse_cursor(cursor)
                 if parsed is None:
-                    return {"ok": False, "error": "Invalid cursor"}
+                    return {"ok": False, "status": 400, "error": "Invalid cursor"}
                 moment, row_id = parsed
                 if newer:
                     query = query.filter(or_(

@@ -50,8 +50,11 @@ class AdminAPI(api_tools.APIModeHandler):
             except (TypeError, ValueError):
                 args.pop("offset")
         result = self.module.list_survey_answers(survey_id, args)
-        # The only way this call fails is a request the caller built wrongly (a bad cursor, offset with a cursor)
-        return result, 200 if result.get("ok") else 400
+        if result.get("ok"):
+            return result, 200
+        # A failure the RPC names as the caller's fault carries its own status (a bad cursor, offset with a
+        # cursor); any other failure is the server's and must not look like bad input
+        return result, result.get("status", 500)
 
 
 class API(api_tools.APIBase):
