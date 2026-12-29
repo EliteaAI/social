@@ -15,6 +15,15 @@ def surveys_module(models_path):
         sys.path.remove(str(pd_path))
 
 
+@pytest.fixture(scope='module')
+def default_survey_module(utils_path):
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("default_survey_for_models", utils_path / "default_survey.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 class TestSurveyQuestionModel:
     def test_valid_slider_question(self, surveys_module):
         q = surveys_module.SurveyQuestionModel(
@@ -64,6 +73,53 @@ class TestSurveyQuestionModel:
     def test_missing_title_raises(self, surveys_module):
         with pytest.raises(ValidationError):
             surveys_module.SurveyQuestionModel(question_type="open")
+
+
+class TestSurveySettingsInOptions:
+    """#8122: placement and the NPS layout are checked on the server, so a typo is refused, not ignored."""
+
+    NPS = {"min": 0, "max": 10, "layout": "nps", "placement": "center"}
+
+    def _question(self, surveys_module, question_type="slider", **options):
+        return surveys_module.SurveyQuestionModel(title="Q", question_type=question_type, options=options)
+
+    @pytest.mark.parametrize("placement", ["top", "center", "bottom_right"])
+    def test_every_listed_placement_is_accepted(self, surveys_module, placement):
+        assert self._question(surveys_module, "open", placement=placement).options["placement"] == placement
+
+    @pytest.mark.parametrize("placement", ["bottom-right", "Top", "left", ""])
+    def test_an_unknown_placement_is_refused(self, surveys_module, placement):
+        with pytest.raises(ValidationError) as exc_info:
+            self._question(surveys_module, "open", placement=placement)
+        assert "placement must be one of" in str(exc_info.value)
+
+    def test_a_survey_without_placement_or_layout_is_accepted(self, surveys_module):
+        assert self._question(surveys_module, "slider", min=0, max=5).options["max"] == 5
+        assert surveys_module.SurveyQuestionModel(title="Q", question_type="open").options is None
+
+    def test_the_nps_layout_on_a_zero_to_ten_slider_is_accepted(self, surveys_module):
+        assert self._question(surveys_module, **self.NPS).options["layout"] == "nps"
+
+    def test_an_unknown_layout_is_refused(self, surveys_module):
+        with pytest.raises(ValidationError) as exc_info:
+            self._question(surveys_module, **{**self.NPS, "layout": "grid"})
+        assert "layout must be 'nps'" in str(exc_info.value)
+
+    def test_the_nps_layout_needs_a_slider(self, surveys_module):
+        with pytest.raises(ValidationError) as exc_info:
+            self._question(surveys_module, "open", layout="nps")
+        assert "needs a slider question" in str(exc_info.value)
+
+    @pytest.mark.parametrize("scale", [{"min": 0, "max": 5}, {"min": 1, "max": 10}, {}])
+    def test_the_nps_layout_needs_the_zero_to_ten_scale(self, surveys_module, scale):
+        with pytest.raises(ValidationError) as exc_info:
+            self._question(surveys_module, layout="nps", **scale)
+        assert "needs a scale from 0 to 10" in str(exc_info.value)
+
+    def test_the_default_survey_passes_the_check(self, surveys_module, default_survey_module):
+        survey = default_survey_module.build_default_survey()
+
+        assert surveys_module.SurveyModel.parse_obj(survey).questions[0].options["layout"] == "nps"
 
 
 class TestSurveyModel:
