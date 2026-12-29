@@ -1,15 +1,8 @@
 from typing import Optional, List, Any
-from pydantic.v1 import BaseModel, root_validator, validator
+from pydantic.v1 import BaseModel, validator
 
 
 QUESTION_TYPES = ("open", "radio", "checkbox", "slider")
-
-# Stored in the `options` of a question. EliteaUI and admin_ui keep the same values: a value that is not
-# listed here would make EliteaUI fall back to the corner without any error (#8122)
-SURVEY_PLACEMENTS = ("top", "center", "bottom_right")
-NPS_LAYOUT = "nps"
-NPS_SCORE_MIN = 0
-NPS_SCORE_MAX = 10
 
 
 class SurveyQuestionModel(BaseModel):
@@ -24,23 +17,6 @@ class SurveyQuestionModel(BaseModel):
         if v not in QUESTION_TYPES:
             raise ValueError(f"question_type must be one of {list(QUESTION_TYPES)}, got '{v}'")
         return v
-
-    @root_validator(skip_on_failure=True)
-    def validate_survey_settings(cls, values):
-        """Placement and the NPS layout live in the free-form options; the values they may take are fixed."""
-        options = values.get("options") or {}
-        placement = options.get("placement")
-        if placement is not None and placement not in SURVEY_PLACEMENTS:
-            raise ValueError(f"placement must be one of {list(SURVEY_PLACEMENTS)}, got '{placement}'")
-        layout = options.get("layout")
-        if layout is not None:
-            if layout != NPS_LAYOUT:
-                raise ValueError(f"layout must be '{NPS_LAYOUT}', got '{layout}'")
-            if values.get("question_type") != "slider":
-                raise ValueError(f"layout '{NPS_LAYOUT}' needs a slider question")
-            if options.get("min") != NPS_SCORE_MIN or options.get("max") != NPS_SCORE_MAX:
-                raise ValueError(f"layout '{NPS_LAYOUT}' needs a scale from {NPS_SCORE_MIN} to {NPS_SCORE_MAX}")
-        return values
 
     class Config:
         schema_extra = {
