@@ -221,8 +221,9 @@ class Module(module.ModuleModel):
                 add_questions(session, survey.id, definition)
                 session.commit()
                 log.info("Upgraded untouched default 'NPS Elitea' survey to the full NPS survey")
-        except Exception as e:  # pylint: disable=W0703
-            log.warning("Failed to seed default NPS survey: %s", e)
+        except Exception:  # pylint: disable=W0703
+            # Starting must not fail because of the seed, but the traceback must stay in the log
+            log.exception("Failed to seed default NPS survey")
 
     def _seed_banner_from_legacy_config(self):
         """Move the single config-based banner (elitea_core extra_ui_config) into social_banners once (#6971)."""

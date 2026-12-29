@@ -307,6 +307,10 @@ class RPC:
         `cursor` continues after the position a previous page ended at (`direction` "older", the default) or
         picks up what arrived after a position (`direction` "newer", oldest of those first). A cursor does not
         move when answers are added or re-submitted, so paging with it never repeats or skips a row (#8122).
+
+        `head_cursor` is the position of the newest row of the page, whichever the direction. `next_cursor` is
+        the position to continue from in the same direction, or None on the last page. `offset` cannot be
+        combined with a cursor: a cursor already says where the page starts.
         """
         date_from = args.get("date_from")
         date_to = args.get("date_to")
@@ -333,6 +337,8 @@ class RPC:
             total = query.count()
 
             cursor = args.get("cursor")
+            if cursor and offset:
+                return {"ok": False, "error": "offset cannot be combined with cursor"}
             if cursor:
                 parsed = _parse_cursor(cursor)
                 if parsed is None:
@@ -355,12 +361,14 @@ class RPC:
             rows = query.order_by(*order).limit(limit + 1).offset(offset).all()
             has_more = len(rows) > limit
             rows = rows[:limit]
+            # "newer" lists oldest first, so the newest row of the page is the last one
+            newest = (rows[-1] if newer else rows[0]) if rows else None
             return {
                 "ok": True,
                 "result": {
                     "total": total,
                     "rows": [r.to_json() for r in rows],
-                    "head_cursor": _row_cursor(rows[0]) if rows else None,
+                    "head_cursor": _row_cursor(newest) if newest else None,
                     "next_cursor": _row_cursor(rows[-1]) if has_more else None,
                 },
             }

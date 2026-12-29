@@ -282,6 +282,42 @@ class TestAnswerListOrder:
             r['user_id'] for r in newer['rows']}
         assert loaded == {1, 2, 3, 4}
 
+    def test_head_cursor_is_the_newest_row_of_the_page_in_both_directions(self, surveys):
+        survey_id, (question_id,) = _seed_survey(surveys)
+        self._seed_answers(surveys, survey_id, question_id, 3)
+        head = surveys.rpc.list_survey_answers(survey_id, {'limit': 3})['result']['head_cursor']
+        with surveys.session() as session:
+            for day, user_id in ((1, 50), (2, 51), (3, 52)):
+                session.add(surveys.models.SurveyAnswer(
+                    question_id=question_id, survey_id=survey_id, user_id=user_id,
+                    answer={'value': 1}, created_at=OLD + timedelta(days=day), updated_at=OLD))
+
+        newer = surveys.rpc.list_survey_answers(
+            survey_id, {'limit': 2, 'cursor': head, 'direction': 'newer'})['result']
+        newest_of_all = surveys.rpc.list_survey_answers(survey_id, {'limit': 1})['result']
+
+        assert [r['user_id'] for r in newer['rows']] == [50, 51]
+        # the page ends at user 51, so its newest row is 51, not the oldest row of the page (50)
+        assert newer['head_cursor'] == newer['next_cursor']
+        assert newer['head_cursor'] != newest_of_all['head_cursor']
+
+    def test_an_offset_together_with_a_cursor_is_refused(self, surveys):
+        survey_id, (question_id,) = _seed_survey(surveys)
+        self._seed_answers(surveys, survey_id, question_id, 4)
+        cursor = surveys.rpc.list_survey_answers(survey_id, {'limit': 2})['result']['next_cursor']
+
+        result = surveys.rpc.list_survey_answers(survey_id, {'limit': 2, 'cursor': cursor, 'offset': 1})
+
+        assert result == {'ok': False, 'error': 'offset cannot be combined with cursor'}
+
+    def test_an_offset_without_a_cursor_still_works(self, surveys):
+        survey_id, (question_id,) = _seed_survey(surveys)
+        self._seed_answers(surveys, survey_id, question_id, 4)
+
+        result = surveys.rpc.list_survey_answers(survey_id, {'limit': 2, 'offset': 2})['result']
+
+        assert len(result['rows']) == 2
+
     @pytest.mark.parametrize('cursor', ['garbage', '2020-01-01T00:00:00|x', '2020-01-01T00:00:00+02:00|1', ''])
     def test_a_broken_cursor_is_refused_or_ignored(self, surveys, cursor):
         survey_id, (question_id,) = _seed_survey(surveys)
