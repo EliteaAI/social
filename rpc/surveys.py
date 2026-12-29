@@ -1,7 +1,7 @@
 from datetime import datetime
 
 from pydantic.v1 import ValidationError
-from sqlalchemy import desc, func
+from sqlalchemy import and_, asc, desc, func, or_
 
 from tools import auth, db
 from pylon.core.tools import web, log
@@ -21,6 +21,22 @@ def _resolve_user_email(user_id: int) -> str:
         user = auth.get_user(user_id=user_id)
         return user.get('email') if user else None
     except Exception:  # pylint: disable=W0703
+        return None
+
+
+def _row_cursor(row) -> str:
+    """Position of an answer row in the report order. Full precision, so rows of one second still tell apart."""
+    return f"{row.created_at.isoformat()}|{row.id}"
+
+
+def _parse_cursor(cursor):
+    try:
+        stamp, row_id = str(cursor).rsplit("|", 1)
+        moment = datetime.fromisoformat(stamp)
+        if moment.tzinfo is not None:
+            return None
+        return moment, int(row_id)
+    except (TypeError, ValueError):
         return None
 
 
@@ -286,10 +302,17 @@ class RPC:
 
     @web.rpc("social_list_survey_answers", "list_survey_answers")
     def list_survey_answers(self, survey_id: int, args: dict) -> dict:
+        """Answers for the report, newest first.
+
+        `cursor` continues after the position a previous page ended at (`direction` "older", the default) or
+        picks up what arrived after a position (`direction` "newer", oldest of those first). A cursor does not
+        move when answers are added or re-submitted, so paging with it never repeats or skips a row (#8122).
+        """
         date_from = args.get("date_from")
         date_to = args.get("date_to")
         limit = args.get("limit", 100)
         offset = args.get("offset", 0)
+        newer = args.get("direction") == "newer"
 
         with db.with_project_schema_session(None) as session:
             query = session.query(SurveyAnswer).filter(
@@ -308,10 +331,36 @@ class RPC:
                     pass
 
             total = query.count()
-            # Answers of one submit share created_at; id makes the order stable so pages never repeat or skip rows
-            query = query.order_by(desc(SurveyAnswer.created_at), desc(SurveyAnswer.id))
-            rows = query.limit(limit).offset(offset).all()
+
+            cursor = args.get("cursor")
+            if cursor:
+                parsed = _parse_cursor(cursor)
+                if parsed is None:
+                    return {"ok": False, "error": "Invalid cursor"}
+                moment, row_id = parsed
+                if newer:
+                    query = query.filter(or_(
+                        SurveyAnswer.created_at > moment,
+                        and_(SurveyAnswer.created_at == moment, SurveyAnswer.id > row_id),
+                    ))
+                else:
+                    query = query.filter(or_(
+                        SurveyAnswer.created_at < moment,
+                        and_(SurveyAnswer.created_at == moment, SurveyAnswer.id < row_id),
+                    ))
+
+            # Answers of one submit share created_at; id makes the order total
+            order = (asc(SurveyAnswer.created_at), asc(SurveyAnswer.id)) if newer else (
+                desc(SurveyAnswer.created_at), desc(SurveyAnswer.id))
+            rows = query.order_by(*order).limit(limit + 1).offset(offset).all()
+            has_more = len(rows) > limit
+            rows = rows[:limit]
             return {
                 "ok": True,
-                "result": {"total": total, "rows": [r.to_json() for r in rows]},
+                "result": {
+                    "total": total,
+                    "rows": [r.to_json() for r in rows],
+                    "head_cursor": _row_cursor(rows[0]) if rows else None,
+                    "next_cursor": _row_cursor(rows[-1]) if has_more else None,
+                },
             }

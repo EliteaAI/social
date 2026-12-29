@@ -149,11 +149,12 @@ class Module(module.ModuleModel):
         Runs on every start. It never enables a survey and never overwrites changes an admin made:
         an existing survey is only upgraded when it is still the untouched old seed (AC-26 to AC-28).
         """
-        from sqlalchemy import func  # pylint: disable=C0415
+        from sqlalchemy import func, text  # pylint: disable=C0415
         from tools import db  # pylint: disable=E0401,C0415
         from .models.surveys import Survey, SurveyQuestion, SurveyAnswer  # pylint: disable=C0415
         from .utils.default_survey import (  # pylint: disable=C0415
-            DEFAULT_SURVEY_MARKER, DEFAULT_SURVEY_NAME, build_default_survey, should_replace_legacy_default,
+            DEFAULT_SURVEY_MARKER, DEFAULT_SURVEY_NAME, DEFAULT_SURVEY_SEED_LOCK_KEY,
+            build_default_survey, should_replace_legacy_default,
         )
 
         def add_questions(session, survey_id, definition):
@@ -168,6 +169,12 @@ class Module(module.ModuleModel):
 
         try:
             with db.with_project_schema_session(None) as session:
+                # Every pylon process runs this on start. The lock lasts until this transaction ends, so a
+                # second process waits, then finds the survey the first one created instead of adding another
+                if session.get_bind().dialect.name == "postgresql":
+                    session.execute(
+                        text("SELECT pg_advisory_xact_lock(:key)"), {"key": DEFAULT_SURVEY_SEED_LOCK_KEY})
+
                 definition = build_default_survey()
 
                 # A renamed default survey is found by the marker on its questions (AC-27b)

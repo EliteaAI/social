@@ -8,6 +8,9 @@ import copy
 DEFAULT_SURVEY_NAME = "NPS Elitea"
 DEFAULT_SURVEY_MARKER = "nps"
 
+# Key of the Postgres advisory lock that makes the start-up seed run one process at a time
+DEFAULT_SURVEY_SEED_LOCK_KEY = 81220001
+
 _REASON_HELPER_TEXT = (
     "Tell us about how ELITEA works for you, or what we should add next. "
     "Your words go straight to the product team."

@@ -20,7 +20,77 @@ def _question(created_at=NOW, updated_at=NOW):
     return {"created_at": created_at, "updated_at": updated_at}
 
 
+# The whole default definition. admin_ui has the same literal in its own tests (nps survey helpers); when
+# the ticket text changes, change both. admin_ui keeps `placement` and `default_survey` outside the question.
+GOLDEN_QUESTIONS = [
+  {
+    "options": {
+      "default_key": "score",
+      "default_survey": "nps",
+      "layout": "nps",
+      "max": 10,
+      "max_label": "Extremely likely",
+      "min": 0,
+      "min_label": "Not at all likely",
+      "placement": "bottom_right"
+    },
+    "position": 0,
+    "question_type": "slider",
+    "title": "How likely are you to recommend ELITEA to a friend or colleague?"
+  },
+  {
+    "options": {
+      "default_key": "reason",
+      "description": "Tell us about how ELITEA works for you, or what we should add next. Your words go straight to the product team.",
+      "max_length": 600,
+      "placeholder": "Example: I would like to see token usage per pipeline run...",
+      "score_titles": {
+        "high": "Great to hear. What do you like most, and what should we add next?",
+        "low": "We are sorry it has not been great. What went wrong or what is frustrating?",
+        "mid": "What would make ELITEA a 9 or 10 for you?"
+      }
+    },
+    "position": 1,
+    "question_type": "open",
+    "title": "What is the main reason for your score?"
+  },
+  {
+    "options": {
+      "choices": [
+        "Feature idea",
+        "Something is not working",
+        "What I like"
+      ],
+      "default_key": "type"
+    },
+    "position": 2,
+    "question_type": "radio",
+    "title": "What kind of feedback is it?"
+  },
+  {
+    "options": {
+      "choices": [
+        "Agents",
+        "Pipelines",
+        "Toolkits and MCP",
+        "Models",
+        "Usage and limits",
+        "Docs and onboarding",
+        "Other"
+      ],
+      "default_key": "area"
+    },
+    "position": 3,
+    "question_type": "checkbox",
+    "title": "Which area is it about?"
+  }
+]
+
+
 class TestDefaultDefinition:
+    def test_whole_definition_matches_the_shared_literal(self, default_survey):
+        assert default_survey.build_default_survey()["questions"] == GOLDEN_QUESTIONS
+
     def test_survey_fields(self, default_survey):
         survey = default_survey.build_default_survey()
 

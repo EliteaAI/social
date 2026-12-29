@@ -22,6 +22,12 @@ class AdminAPI(api_tools.APIModeHandler):
              "description": "Max rows to return."},
             {"name": "offset", "in": "query", "schema": {"type": "integer"},
              "description": "Row offset for pagination."},
+            {"name": "cursor", "in": "query", "schema": {"type": "string"},
+             "description": "Position to continue from: `next_cursor` or `head_cursor` of an earlier page. "
+                            "Unlike offset it does not move when answers are added."},
+            {"name": "direction", "in": "query", "schema": {"type": "string", "enum": ["older", "newer"]},
+             "description": "With a cursor: `older` (default) continues down the list, `newer` returns what "
+                            "arrived after the cursor, oldest first."},
         ],
         available_to_users=False,
     )
@@ -43,7 +49,7 @@ class AdminAPI(api_tools.APIModeHandler):
             except (TypeError, ValueError):
                 args.pop("offset")
         result = self.module.list_survey_answers(survey_id, args)
-        return result, 200
+        return result, 200 if result.get("ok") else 400
 
 
 class API(api_tools.APIBase):

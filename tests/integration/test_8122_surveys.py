@@ -196,6 +196,104 @@ class TestAnswerListOrder:
 
         assert [r['user_id'] for r in rows] == [1, 2]
 
+    def test_a_cursor_pages_down_without_repeating_or_skipping(self, surveys):
+        survey_id, (question_id,) = _seed_survey(surveys)
+        self._seed_answers(surveys, survey_id, question_id, 7)
+
+        seen, cursor = [], None
+        while True:
+            args = {'limit': 3}
+            if cursor:
+                args['cursor'] = cursor
+            result = surveys.rpc.list_survey_answers(survey_id, args)['result']
+            seen.extend(r['id'] for r in result['rows'])
+            cursor = result['next_cursor']
+            if not cursor:
+                break
+
+        assert len(seen) == 7
+        assert seen == sorted(seen, reverse=True)
+
+    def test_the_last_page_has_no_next_cursor_and_the_first_has_a_head_cursor(self, surveys):
+        survey_id, (question_id,) = _seed_survey(surveys)
+        self._seed_answers(surveys, survey_id, question_id, 3)
+
+        result = surveys.rpc.list_survey_answers(survey_id, {'limit': 3})['result']
+
+        assert result['next_cursor'] is None
+        assert result['head_cursor']
+
+    def test_an_empty_list_has_no_cursors(self, surveys):
+        survey_id, _ = _seed_survey(surveys)
+
+        result = surveys.rpc.list_survey_answers(survey_id, {})['result']
+
+        assert result['head_cursor'] is None
+        assert result['next_cursor'] is None
+
+    def test_a_cursor_does_not_move_when_answers_arrive(self, surveys):
+        survey_id, (question_id,) = _seed_survey(surveys)
+        self._seed_answers(surveys, survey_id, question_id, 6)
+        first = surveys.rpc.list_survey_answers(survey_id, {'limit': 3})['result']
+        # three newer answers arrive after the first page was read
+        with surveys.session() as session:
+            for user_id in (50, 51, 52):
+                session.add(surveys.models.SurveyAnswer(
+                    question_id=question_id, survey_id=survey_id, user_id=user_id,
+                    answer={'value': 1}, created_at=OLD + timedelta(days=1), updated_at=OLD))
+
+        second = surveys.rpc.list_survey_answers(
+            survey_id, {'limit': 3, 'cursor': first['next_cursor']})['result']
+
+        assert {r['id'] for r in first['rows']}.isdisjoint({r['id'] for r in second['rows']})
+        assert all(r['user_id'] <= 6 for r in second['rows'])
+        assert second['next_cursor'] is None
+
+    def test_newer_returns_what_arrived_after_the_cursor_oldest_first(self, surveys):
+        survey_id, (question_id,) = _seed_survey(surveys)
+        self._seed_answers(surveys, survey_id, question_id, 3)
+        head = surveys.rpc.list_survey_answers(survey_id, {'limit': 3})['result']['head_cursor']
+        with surveys.session() as session:
+            for day, user_id in ((1, 50), (2, 51)):
+                session.add(surveys.models.SurveyAnswer(
+                    question_id=question_id, survey_id=survey_id, user_id=user_id,
+                    answer={'value': 1}, created_at=OLD + timedelta(days=day), updated_at=OLD))
+
+        result = surveys.rpc.list_survey_answers(
+            survey_id, {'cursor': head, 'direction': 'newer'})['result']
+
+        assert [r['user_id'] for r in result['rows']] == [50, 51]
+
+    def test_a_row_submitted_again_after_the_first_page_is_found_by_the_newer_pass(self, surveys):
+        """The case an offset cannot cover: an unloaded old row jumps to the top while the report loads."""
+        survey_id, (question_id,) = _seed_survey(surveys)
+        self._seed_answers(surveys, survey_id, question_id, 4)
+        first = surveys.rpc.list_survey_answers(survey_id, {'limit': 2})['result']
+        oldest_user = 1
+        surveys.rpc.submit_survey_response(
+            survey_id, {'answers': [{'question_id': question_id, 'answer': 10}]}, oldest_user)
+
+        older = surveys.rpc.list_survey_answers(
+            survey_id, {'limit': 2, 'cursor': first['next_cursor']})['result']
+        newer = surveys.rpc.list_survey_answers(
+            survey_id, {'limit': 10, 'cursor': first['head_cursor'], 'direction': 'newer'})['result']
+
+        loaded = {r['user_id'] for r in first['rows']} | {r['user_id'] for r in older['rows']} | {
+            r['user_id'] for r in newer['rows']}
+        assert loaded == {1, 2, 3, 4}
+
+    @pytest.mark.parametrize('cursor', ['garbage', '2020-01-01T00:00:00|x', '2020-01-01T00:00:00+02:00|1', ''])
+    def test_a_broken_cursor_is_refused_or_ignored(self, surveys, cursor):
+        survey_id, (question_id,) = _seed_survey(surveys)
+        self._seed_answers(surveys, survey_id, question_id, 2)
+
+        result = surveys.rpc.list_survey_answers(survey_id, {'cursor': cursor})
+
+        if cursor:
+            assert result == {'ok': False, 'error': 'Invalid cursor'}
+        else:
+            assert result['ok'] is True
+
     def test_rows_without_an_answer_are_left_out(self, surveys):
         survey_id, _ = _seed_survey(surveys)
         surveys.rpc.dismiss_survey(survey_id, USER)
@@ -212,6 +310,49 @@ class TestAnswerListOrder:
         window = {'date_from': (datetime.now() - timedelta(days=1)).isoformat()}
 
         assert surveys.rpc.list_survey_answers(survey_id, window)['result']['total'] == 1
+
+
+class TestSavingWithoutChangesKeepsTheSurveyHidden:
+    """A save that changes nothing must not show the survey again to people who answered it."""
+
+    def _save(self, surveys, survey_id, **fields):
+        import sys
+        sys.modules['tools'].auth.current_user = lambda: {'id': 1}
+        return surveys.rpc.update_survey.__func__(surveys.rpc, survey_id, fields)
+
+    def _updated_at(self, surveys, survey_id):
+        with surveys.session() as session:
+            return session.query(surveys.models.Survey).get(survey_id).updated_at
+
+    def _stamp(self, surveys, survey_id, description):
+        with surveys.session() as session:
+            session.query(surveys.models.Survey).filter_by(id=survey_id).update(
+                {'updated_at': OLD, 'description': description})
+
+    def test_the_same_values_do_not_move_updated_at(self, surveys):
+        survey_id, _ = _seed_survey(surveys)
+        self._stamp(surveys, survey_id, 'note')
+
+        self._save(surveys, survey_id, name='NPS', description='note', enabled=True, dismissible=True)
+
+        assert self._updated_at(surveys, survey_id) == OLD
+
+    def test_a_null_description_over_an_empty_one_does_not_move_updated_at(self, surveys):
+        """The form sends null for an empty description; an old empty string in the database stays as it is."""
+        survey_id, _ = _seed_survey(surveys)
+        self._stamp(surveys, survey_id, '')
+
+        self._save(surveys, survey_id, name='NPS', description=None, enabled=True, dismissible=True)
+
+        assert self._updated_at(surveys, survey_id) == OLD
+
+    def test_a_real_change_moves_updated_at(self, surveys):
+        survey_id, _ = _seed_survey(surveys)
+        self._stamp(surveys, survey_id, 'note')
+
+        self._save(surveys, survey_id, description='changed')
+
+        assert self._updated_at(surveys, survey_id) > OLD
 
 
 class TestSeedDefaultSurvey:
@@ -312,6 +453,58 @@ class TestSeedDefaultSurvey:
         surveys.seed_module()
 
         assert sorted(self._survey_names(surveys)) == ['NPS', 'NPS Elitea']
+
+    @staticmethod
+    def _proxy_sessions(monkeypatch, dialect_name, recorded):
+        """Wraps every session of the seed: reports `dialect_name` and records (and skips) lock statements."""
+        import sys
+        from contextlib import contextmanager
+        from types import SimpleNamespace
+
+        tools = sys.modules['tools']
+        original = tools.db.with_project_schema_session
+
+        class SessionProxy:
+            def __init__(self, session):
+                self._session = session
+
+            def __getattr__(self, name):
+                return getattr(self._session, name)
+
+            def get_bind(self):
+                return SimpleNamespace(dialect=SimpleNamespace(name=dialect_name))
+
+            def execute(self, statement, params=None, *args, **kwargs):
+                if 'pg_advisory' in str(statement):
+                    recorded.append((str(statement), params))
+                    return None
+                return self._session.execute(statement, params, *args, **kwargs)
+
+        @contextmanager
+        def wrapped(_project_id=None):
+            with original(_project_id) as session:
+                yield SessionProxy(session)
+
+        monkeypatch.setattr(tools.db, 'with_project_schema_session', wrapped)
+
+    def test_postgres_takes_the_seed_lock_before_looking_for_the_survey(self, surveys, monkeypatch):
+        """Two processes starting together must not both see "no survey" and each add one."""
+        locks = []
+        self._proxy_sessions(monkeypatch, 'postgresql', locks)
+
+        surveys.seed_module()
+
+        assert locks == [('SELECT pg_advisory_xact_lock(:key)', {'key': 81220001})]
+        assert self._survey_names(surveys) == ['NPS Elitea']
+
+    def test_sqlite_skips_the_seed_lock(self, surveys, monkeypatch):
+        locks = []
+        self._proxy_sessions(monkeypatch, 'sqlite', locks)
+
+        surveys.seed_module()
+
+        assert locks == []
+        assert self._survey_names(surveys) == ['NPS Elitea']
 
     def test_a_failure_is_logged_and_never_raised(self, surveys, monkeypatch):
         import sys
