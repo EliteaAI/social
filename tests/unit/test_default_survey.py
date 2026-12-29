@@ -19,13 +19,16 @@ NOW = datetime(2026, 12, 28, 12, 0, 0)
 LEGACY_TITLE = "How likely are you to recommend Elitea to a friend or colleague?"
 
 
-def _question(created_at=NOW, updated_at=NOW, title=LEGACY_TITLE, options=None, question_type="slider"):
+_DEFAULT_OPTIONS = object()
+
+
+def _question(created_at=NOW, updated_at=NOW, title=LEGACY_TITLE, options=_DEFAULT_OPTIONS, question_type="slider"):
     """The old seed's question by default: created with the survey, never edited, no marker or key."""
     return {
         "created_at": created_at,
         "updated_at": updated_at,
         "title": title,
-        "options": {"min": 0, "max": 10} if options is None else options,
+        "options": {"min": 0, "max": 10} if options is _DEFAULT_OPTIONS else options,
         "question_type": question_type,
     }
 
