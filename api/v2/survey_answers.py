@@ -21,7 +21,14 @@ class AdminAPI(api_tools.APIModeHandler):
             {"name": "limit", "in": "query", "schema": {"type": "integer"},
              "description": "Max rows to return."},
             {"name": "offset", "in": "query", "schema": {"type": "integer"},
-             "description": "Row offset for pagination."},
+             "description": "Row offset for pagination. Cannot be combined with `cursor`."},
+            {"name": "cursor", "in": "query", "schema": {"type": "string"},
+             "description": "Position to continue from: `next_cursor` or `head_cursor` of an earlier page "
+                            "(`head_cursor` is the newest row of that page). Unlike offset it does not "
+                            "move when answers are added."},
+            {"name": "direction", "in": "query", "schema": {"type": "string", "enum": ["older", "newer"]},
+             "description": "With a cursor: `older` (default) continues down the list, `newer` returns what "
+                            "arrived after the cursor, oldest first."},
         ],
         available_to_users=False,
     )
@@ -43,7 +50,11 @@ class AdminAPI(api_tools.APIModeHandler):
             except (TypeError, ValueError):
                 args.pop("offset")
         result = self.module.list_survey_answers(survey_id, args)
-        return result, 200
+        if result.get("ok"):
+            return result, 200
+        # A failure the RPC names as the caller's fault carries its own status (a bad cursor, offset with a
+        # cursor); any other failure is the server's and must not look like bad input
+        return result, result.get("status", 500)
 
 
 class API(api_tools.APIBase):

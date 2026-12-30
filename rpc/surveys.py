@@ -1,7 +1,7 @@
 from datetime import datetime
 
 from pydantic.v1 import ValidationError
-from sqlalchemy import desc
+from sqlalchemy import and_, asc, desc, func, or_
 
 from tools import auth, db
 from pylon.core.tools import web, log
@@ -21,6 +21,22 @@ def _resolve_user_email(user_id: int) -> str:
         user = auth.get_user(user_id=user_id)
         return user.get('email') if user else None
     except Exception:  # pylint: disable=W0703
+        return None
+
+
+def _row_cursor(row) -> str:
+    """Position of an answer row in the report order. Full precision, so rows of one second still tell apart."""
+    return f"{row.created_at.isoformat()}|{row.id}"
+
+
+def _parse_cursor(cursor):
+    try:
+        stamp, row_id = str(cursor).rsplit("|", 1)
+        moment = datetime.fromisoformat(stamp)
+        if moment.tzinfo is not None:
+            return None
+        return moment, int(row_id)
+    except (TypeError, ValueError):
         return None
 
 
@@ -46,6 +62,9 @@ def _upsert_answer_row(session, survey, question, user_id, user_email=None):
         row.question_title = question.title
         if not row.user_email:
             row.user_email = user_email or _resolve_user_email(user_id)
+        # A repeated identical answer or dismissal changes no column, so `onupdate` never fires and a
+        # restarted survey would come back on every page load. A SQL expression always forces the UPDATE (#8122)
+        row.updated_at = func.now()
     return row
 
 
@@ -229,8 +248,9 @@ class RPC:
                 return {"ok": False, "error": f"Survey with id '{survey_id}' not found"}
             questions = session.query(SurveyQuestion).filter(
                 SurveyQuestion.survey_id == survey_id).all()
+            user_email = _resolve_user_email(user_id)
             for question in questions:
-                row = _upsert_answer_row(session, survey, question, user_id)
+                row = _upsert_answer_row(session, survey, question, user_id, user_email)
                 row.shown = True
             session.commit()
             return {"ok": True, "result": "shown"}
@@ -243,8 +263,9 @@ class RPC:
                 return {"ok": False, "error": f"Survey with id '{survey_id}' not found"}
             questions = session.query(SurveyQuestion).filter(
                 SurveyQuestion.survey_id == survey_id).all()
+            user_email = _resolve_user_email(user_id)
             for question in questions:
-                row = _upsert_answer_row(session, survey, question, user_id)
+                row = _upsert_answer_row(session, survey, question, user_id, user_email)
                 row.dismissed = True
             session.commit()
             return {"ok": True, "result": "dismissed"}
@@ -273,15 +294,29 @@ class RPC:
                 row = _upsert_answer_row(session, survey, question, user_id, user_email)
                 row.answer = {"value": item.get("answer")}
                 row.shown = True
+                # The report filters on created_at: it must be the submit time, not the time of an
+                # earlier dismissal in a previous round (#8122, AC-24b)
+                row.created_at = func.now()
             session.commit()
             return {"ok": True, "result": "submitted"}
 
     @web.rpc("social_list_survey_answers", "list_survey_answers")
     def list_survey_answers(self, survey_id: int, args: dict) -> dict:
+        """Answers for the report, newest first.
+
+        `cursor` continues after the position a previous page ended at (`direction` "older", the default) or
+        picks up what arrived after a position (`direction` "newer", oldest of those first). A cursor does not
+        move when answers are added or re-submitted, so paging with it never repeats or skips a row (#8122).
+
+        `head_cursor` is the position of the newest row of the page, whichever the direction. `next_cursor` is
+        the position to continue from in the same direction, or None on the last page. `offset` cannot be
+        combined with a cursor: a cursor already says where the page starts.
+        """
         date_from = args.get("date_from")
         date_to = args.get("date_to")
         limit = args.get("limit", 100)
         offset = args.get("offset", 0)
+        newer = args.get("direction") == "newer"
 
         with db.with_project_schema_session(None) as session:
             query = session.query(SurveyAnswer).filter(
@@ -300,9 +335,41 @@ class RPC:
                     pass
 
             total = query.count()
-            query = query.order_by(desc(SurveyAnswer.created_at))
-            rows = query.limit(limit).offset(offset).all()
+
+            cursor = args.get("cursor")
+            if cursor and offset:
+                return {"ok": False, "status": 400, "error": "offset cannot be combined with cursor"}
+            if cursor:
+                parsed = _parse_cursor(cursor)
+                if parsed is None:
+                    return {"ok": False, "status": 400, "error": "Invalid cursor"}
+                moment, row_id = parsed
+                if newer:
+                    query = query.filter(or_(
+                        SurveyAnswer.created_at > moment,
+                        and_(SurveyAnswer.created_at == moment, SurveyAnswer.id > row_id),
+                    ))
+                else:
+                    query = query.filter(or_(
+                        SurveyAnswer.created_at < moment,
+                        and_(SurveyAnswer.created_at == moment, SurveyAnswer.id < row_id),
+                    ))
+
+            # Answers of one submit share created_at; id makes the order total
+            order = (asc(SurveyAnswer.created_at), asc(SurveyAnswer.id)) if newer else (
+                desc(SurveyAnswer.created_at), desc(SurveyAnswer.id))
+            rows = query.order_by(*order).limit(limit + 1).offset(offset).all()
+            has_more = len(rows) > limit
+            rows = rows[:limit]
+            # "newer" lists oldest first, so the newest row of the page is the last one
+            newest = (rows[-1] if newer else rows[0]) if rows else None
             return {
                 "ok": True,
-                "result": {"total": total, "rows": [r.to_json() for r in rows]},
+                "result": {
+                    "total": total,
+                    "rows": [r.to_json() for r in rows],
+                    "head_cursor": _row_cursor(newest) if newest else None,
+                    # limit=0 fetches one row only to learn has_more; there is no last row to continue from
+                    "next_cursor": _row_cursor(rows[-1]) if has_more and rows else None,
+                },
             }

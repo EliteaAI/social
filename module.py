@@ -144,39 +144,100 @@ class Module(module.ModuleModel):
         # so they use @api_tools.endpoint_metrics without check_api — no extra permission needed.
 
     def _seed_default_survey(self):
-        """Seed the default 'NPS Elitea' survey once (AC2)."""
+        """Make sure the default 'NPS Elitea' survey exists, complete and disabled (#8122).
+
+        Runs on every start. It never enables a survey and never overwrites changes an admin made:
+        an existing survey is only upgraded when it is still the untouched old seed (AC-26 to AC-28).
+        """
+        from sqlalchemy import func, text  # pylint: disable=C0415
         from tools import db  # pylint: disable=E0401,C0415
-        from .models.surveys import Survey, SurveyQuestion  # pylint: disable=C0415
+        from .models.surveys import Survey, SurveyQuestion, SurveyAnswer  # pylint: disable=C0415
+        from .utils.default_survey import (  # pylint: disable=C0415
+            DEFAULT_SURVEY_MARKER, DEFAULT_SURVEY_NAME, DEFAULT_SURVEY_SEED_LOCK_KEY,
+            build_default_survey, has_legacy_score_question, is_default_survey_marker,
+            should_replace_legacy_default,
+        )
+
+        def add_questions(session, survey_id, definition):
+            for question in definition["questions"]:
+                session.add(SurveyQuestion(
+                    survey_id=survey_id,
+                    title=question["title"],
+                    question_type=question["question_type"],
+                    options=question["options"],
+                    position=question["position"],
+                ))
+
         try:
             with db.with_project_schema_session(None) as session:
-                exists = session.query(Survey).filter(Survey.name == "NPS Elitea").first()
-                if exists:
+                # Every pylon process runs this on start. The lock lasts until this transaction ends, so a
+                # second process waits, then finds the survey the first one created instead of adding another
+                if session.get_bind().dialect.name == "postgresql":
+                    session.execute(
+                        text("SELECT pg_advisory_xact_lock(:key)"), {"key": DEFAULT_SURVEY_SEED_LOCK_KEY})
+
+                definition = build_default_survey()
+
+                # A renamed default survey is found by the marker on its questions (AC-27b)
+                survey = session.query(Survey).filter(Survey.name == DEFAULT_SURVEY_NAME).first()
+                if survey is None:
+                    marked = session.query(SurveyQuestion).filter(
+                        SurveyQuestion.options["default_survey"].astext == DEFAULT_SURVEY_MARKER,
+                    ).first()
+                    if marked is not None:
+                        survey = session.query(Survey).get(marked.survey_id)
+
+                if survey is None:
+                    survey = Survey(
+                        name=definition["name"],
+                        description=definition["description"],
+                        enabled=False,
+                        dismissible=definition["dismissible"],
+                    )
+                    session.add(survey)
+                    session.flush()
+                    add_questions(session, survey.id, definition)
+                    session.commit()
+                    log.info("Seeded default 'NPS Elitea' survey")
                     return
-                survey = Survey(
-                    name="NPS Elitea",
-                    description="Net Promoter Score survey for Elitea (internal note for POs/Admins).",
-                    enabled=False,
-                    dismissible=True,
-                )
-                session.add(survey)
+
+                questions = session.query(SurveyQuestion).filter(
+                    SurveyQuestion.survey_id == survey.id).all()
+                answer_count = session.query(func.count(SurveyAnswer.id)).filter(
+                    SurveyAnswer.survey_id == survey.id).scalar() or 0
+                question_facts = [
+                    {"title": q.title, "question_type": q.question_type, "options": q.options,
+                     "created_at": q.created_at, "updated_at": q.updated_at}
+                    for q in questions
+                ]
+                if not should_replace_legacy_default(
+                    survey_enabled=survey.enabled,
+                    survey_created_at=survey.created_at,
+                    survey_updated_at=survey.updated_at,
+                    answer_count=answer_count,
+                    questions=question_facts,
+                ):
+                    # A kept survey that is still the old seed's survey gets the marker, so it is found after
+                    # a rename (AC-27b) and gets Restore default (AC-27). Nothing else of it is changed
+                    if (has_legacy_score_question(question_facts)
+                            and not any(is_default_survey_marker(q.options) for q in questions)):
+                        first = min(questions, key=lambda q: (q.position or 0, q.id))
+                        first.options = {**(first.options or {}), "default_survey": DEFAULT_SURVEY_MARKER}
+                        session.commit()
+                        log.info("Marked the kept default 'NPS Elitea' survey")
+                    return
+
+                survey.description = definition["description"]
+                survey.dismissible = definition["dismissible"]
+                for question in questions:
+                    session.delete(question)
                 session.flush()
-                session.add(SurveyQuestion(
-                    survey_id=survey.id,
-                    title="How likely are you to recommend Elitea to a friend or colleague?",
-                    question_type="slider",
-                    options={
-                        "min": 0,
-                        "max": 10,
-                        "min_label": "Not likely",
-                        "max_label": "Very likely",
-                        "style": "buttons",
-                    },
-                    position=0,
-                ))
+                add_questions(session, survey.id, definition)
                 session.commit()
-                log.info("Seeded default 'NPS Elitea' survey")
-        except Exception as e:  # pylint: disable=W0703
-            log.warning("Failed to seed default NPS survey: %s", e)
+                log.info("Upgraded untouched default 'NPS Elitea' survey to the full NPS survey")
+        except Exception:  # pylint: disable=W0703
+            # Starting must not fail because of the seed, but the traceback must stay in the log
+            log.exception("Failed to seed default NPS survey")
 
     def _seed_banner_from_legacy_config(self):
         """Move the single config-based banner (elitea_core extra_ui_config) into social_banners once (#6971)."""
