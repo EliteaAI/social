@@ -40,14 +40,19 @@ def _parse_cursor(cursor):
         return None
 
 
-def _upsert_answer_row(session, survey, question, user_id, user_email=None):
+# Tells "not looked up yet" apart from None, which is "looked up, no email found". Callers resolve the email once
+# for all questions and outside the transaction; the helper must not repeat the auth call per row inside it
+_EMAIL_NOT_RESOLVED = object()
+
+
+def _upsert_answer_row(session, survey, question, user_id, user_email=_EMAIL_NOT_RESOLVED):
+    if user_email is _EMAIL_NOT_RESOLVED:
+        user_email = _resolve_user_email(user_id)
     row = session.query(SurveyAnswer).filter(
         SurveyAnswer.question_id == question.id,
         SurveyAnswer.user_id == user_id,
     ).first()
     if not row:
-        if user_email is None:
-            user_email = _resolve_user_email(user_id)
         row = SurveyAnswer(
             question_id=question.id,
             survey_id=survey.id,
@@ -61,7 +66,7 @@ def _upsert_answer_row(session, survey, question, user_id, user_email=None):
         row.survey_name = survey.name
         row.question_title = question.title
         if not row.user_email:
-            row.user_email = user_email or _resolve_user_email(user_id)
+            row.user_email = user_email
         # A repeated identical answer or dismissal changes no column, so `onupdate` never fires and a
         # restarted survey would come back on every page load. A SQL expression always forces the UPDATE (#8122)
         row.updated_at = func.now()
@@ -278,6 +283,10 @@ class RPC:
         if not answers:
             return {"ok": False, "error": "No answers provided"}
 
+        # Resolved before the session opens: the transaction start time stamps `created_at`, and an
+        # auth call inside the transaction would widen the gap between that stamp and the commit
+        user_email = _resolve_user_email(user_id)
+
         with db.with_project_schema_session(None) as session:
             survey = session.query(Survey).get(survey_id)
             if not survey:
@@ -286,7 +295,6 @@ class RPC:
                 q.id: q for q in session.query(SurveyQuestion).filter(
                     SurveyQuestion.survey_id == survey_id).all()
             }
-            user_email = _resolve_user_email(user_id)
             for item in answers:
                 question = questions.get(item.get("question_id"))
                 if not question:
@@ -306,7 +314,12 @@ class RPC:
 
         `cursor` continues after the position a previous page ended at (`direction` "older", the default) or
         picks up what arrived after a position (`direction` "newer", oldest of those first). A cursor does not
-        move when answers are added or re-submitted, so paging with it never repeats or skips a row (#8122).
+        move when answers are added or re-submitted, so paging with it does not repeat a row (#8122).
+
+        `created_at` is the transaction start time, not the commit time. A submit that starts earlier than
+        another and commits later can land behind a `head_cursor` a report has already read, and neither
+        direction returns that row. This needs two overlapping submits during one report load, and the
+        window is only the database work of a submit, so it is rare. A reload of the report picks the row up.
 
         `head_cursor` is the position of the newest row of the page, whichever the direction. `next_cursor` is
         the position to continue from in the same direction, or None on the last page. `offset` cannot be

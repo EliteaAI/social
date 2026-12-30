@@ -3,6 +3,7 @@
 Run via:
     python3 tests/run_tests.py integration/test_8122_surveys.py -v
 """
+import contextlib
 from datetime import datetime, timedelta
 
 import pytest
@@ -149,6 +150,95 @@ class TestEmailLookup:
 
         assert calls == [USER]
         assert {a['user_email'] for a in _answers(surveys, survey_id)} == {'user7@example.com'}
+
+
+class TestSubmitResolvesTheEmailOutsideTheTransaction:
+    """`created_at` is the transaction start time. The auth call must not run inside that transaction, or the
+    gap between the stamp and the commit grows and a report page can miss a late-committing submit."""
+
+    @staticmethod
+    def _record_events(surveys, monkeypatch):
+        import sys
+        module = sys.modules[surveys.rpc.__class__.__module__]
+        events = []
+        original_resolve = module._resolve_user_email
+        original_session = module.db.with_project_schema_session
+
+        def recording_resolve(user_id):
+            events.append('resolve_email')
+            return original_resolve(user_id)
+
+        @contextlib.contextmanager
+        def recording_session(*args, **kwargs):
+            events.append('open_session')
+            with original_session(*args, **kwargs) as session:
+                yield session
+            events.append('close_session')
+
+        monkeypatch.setattr(module, '_resolve_user_email', recording_resolve)
+        monkeypatch.setattr(module.db, 'with_project_schema_session', recording_session)
+        return events
+
+    def test_the_email_is_resolved_before_the_session_opens(self, surveys, monkeypatch):
+        survey_id, (question_id,) = _seed_survey(surveys)
+        events = self._record_events(surveys, monkeypatch)
+
+        surveys.rpc.submit_survey_response(
+            survey_id, {'answers': [{'question_id': question_id, 'answer': 8}]}, USER)
+
+        assert events == ['resolve_email', 'open_session', 'close_session']
+
+    def test_the_email_is_resolved_once_for_all_answers_of_a_submit(self, surveys, monkeypatch):
+        survey_id, question_ids = _seed_survey(surveys, question_count=3)
+        events = self._record_events(surveys, monkeypatch)
+
+        surveys.rpc.submit_survey_response(
+            survey_id, {'answers': [{'question_id': q, 'answer': 5} for q in question_ids]}, USER)
+
+        assert events.count('resolve_email') == 1
+
+    def test_the_resolved_email_is_stored_on_every_answer_row(self, surveys):
+        survey_id, question_ids = _seed_survey(surveys, question_count=2)
+        surveys.emails[USER] = 'user7@example.com'
+
+        surveys.rpc.submit_survey_response(
+            survey_id, {'answers': [{'question_id': q, 'answer': 5} for q in question_ids]}, USER)
+
+        assert {a['user_email'] for a in _answers(surveys, survey_id)} == {'user7@example.com'}
+
+    def test_a_failing_email_lookup_does_not_block_the_submit(self, surveys, monkeypatch):
+        import sys
+        survey_id, (question_id,) = _seed_survey(surveys)
+        module = sys.modules[surveys.rpc.__class__.__module__]
+
+        def broken_get_user(**_kwargs):
+            raise RuntimeError('auth is down')
+
+        monkeypatch.setattr(module.auth, 'get_user', broken_get_user)
+
+        result = surveys.rpc.submit_survey_response(
+            survey_id, {'answers': [{'question_id': question_id, 'answer': 8}]}, USER)
+
+        assert result == {'ok': True, 'result': 'submitted'}
+        row = _answers(surveys, survey_id)[0]
+        assert row['answer'] == {'value': 8}
+        assert row['user_email'] is None
+
+    def test_a_missing_survey_is_still_refused(self, surveys):
+        result = surveys.rpc.submit_survey_response(
+            99999, {'answers': [{'question_id': 1, 'answer': 8}]}, USER)
+
+        assert result['ok'] is False
+        assert '99999' in result['error']
+
+    def test_an_empty_submit_does_not_look_up_the_email(self, surveys, monkeypatch):
+        survey_id, _ = _seed_survey(surveys)
+        events = self._record_events(surveys, monkeypatch)
+
+        result = surveys.rpc.submit_survey_response(survey_id, {'answers': []}, USER)
+
+        assert result['ok'] is False
+        assert events == []
 
 
 class TestAnswerListOrder:
